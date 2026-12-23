@@ -3,6 +3,7 @@ package com.aydeniz.camkesim
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -21,8 +22,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -42,6 +45,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -80,6 +86,13 @@ data class GlassInputRow(
     val width: Double,
     val height: Double,
     val qty: Int
+)
+
+data class ParsedDimCandidate(
+    val width: Double,
+    val height: Double,
+    val qty: Int = 1,
+    val rawLine: String
 )
 
 data class CutPiece(
@@ -146,12 +159,59 @@ private fun fmt(v: Double): String {
     }
 }
 
+private fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
+    if (degrees % 360f == 0f) return bitmap
+    val matrix = Matrix().apply { postRotate(degrees) }
+    return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+}
+
 private fun loadBitmapFromUri(context: Context, uri: Uri): Bitmap? {
     return runCatching {
         context.contentResolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream)
         }
     }.getOrNull()
+}
+
+private fun extractDimensionsFromOcrText(rawText: String): List<ParsedDimCandidate> {
+    val results = mutableListOf<ParsedDimCandidate>()
+    val seen = mutableSetOf<String>()
+    val pairRegex = Regex("""(\d+(?:[.,]\d+)?)\s*[xX×*]\s*(\d+(?:[.,]\d+)?)(?:\s*(?:adet|x|ad)?\s*(\d+))?""")
+
+    rawText.lines().forEach { line ->
+        val cleanedLine = line.trim()
+        if (cleanedLine.isEmpty()) return@forEach
+
+        pairRegex.findAll(cleanedLine).forEach { match ->
+            val w = parseDecimal(match.groupValues[1])
+            val h = parseDecimal(match.groupValues[2])
+            val qty = match.groupValues.getOrNull(3)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+            if (w != null && h != null) {
+                val key = "${fmt(w)}x${fmt(h)}x$qty"
+                if (seen.add(key)) {
+                    results.add(ParsedDimCandidate(w, h, qty, cleanedLine))
+                }
+            }
+        }
+    }
+
+    // Satır sonları kopuksa tüm metinde eşleşme ara
+    if (results.isEmpty()) {
+        val compact = rawText.replace("\n", " ")
+        pairRegex.findAll(compact).forEach { match ->
+            val w = parseDecimal(match.groupValues[1])
+            val h = parseDecimal(match.groupValues[2])
+            val qty = match.groupValues.getOrNull(3)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+            if (w != null && h != null) {
+                val key = "${fmt(w)}x${fmt(h)}x$qty"
+                if (seen.add(key)) {
+                    results.add(ParsedDimCandidate(w, h, qty, compact.trim()))
+                }
+            }
+        }
+    }
+
+    return results
 }
 
 private val pozColors = listOf(
@@ -294,10 +354,42 @@ fun CamKesimApp() {
     var resultSheets by remember { mutableStateOf<List<SheetResult>>(emptyList()) }
     var unplaceablePieces by remember { mutableStateOf<List<CutPiece>>(emptyList()) }
 
-    // API'siz sistem kamerası (FileProvider + TakePicture)
+    // Kamera + cihaz içi ML Kit OCR
     var photoUri by remember { mutableStateOf<Uri?>(null) }
     var pendingUri by remember { mutableStateOf<Uri?>(null) }
     var photoBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var isRecognizing by remember { mutableStateOf(false) }
+    var ocrRawText by remember { mutableStateOf("") }
+    val ocrCandidates = remember { mutableStateListOf<ParsedDimCandidate>() }
+
+    val recognizer = remember { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+
+    DisposableEffect(Unit) {
+        onDispose { recognizer.close() }
+    }
+
+    fun runOcrOnBitmap(bitmap: Bitmap) {
+        isRecognizing = true
+        ocrCandidates.clear()
+        val image = InputImage.fromBitmap(bitmap, 0)
+        recognizer.process(image)
+            .addOnSuccessListener { visionText ->
+                ocrRawText = visionText.text
+                val found = extractDimensionsFromOcrText(visionText.text)
+                ocrCandidates.addAll(found)
+                if (found.isNotEmpty()) {
+                    inputW = fmt(found.first().width)
+                    inputH = fmt(found.first().height)
+                    inputQty = found.first().qty.toString()
+                    inputError = null
+                }
+                isRecognizing = false
+            }
+            .addOnFailureListener {
+                ocrRawText = ""
+                isRecognizing = false
+            }
+    }
 
     val takePictureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
@@ -305,7 +397,11 @@ fun CamKesimApp() {
         if (success) {
             val captured = pendingUri
             photoUri = captured
-            photoBitmap = captured?.let { loadBitmapFromUri(context, it) }
+            val bmp = captured?.let { loadBitmapFromUri(context, it) }
+            photoBitmap = bmp
+            if (bmp != null) {
+                runOcrOnBitmap(bmp)
+            }
         }
     }
 
@@ -374,7 +470,6 @@ fun CamKesimApp() {
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Çekilen referans fotoğraf önizlemesi (varsa)
             if (photoBitmap != null) {
                 item {
                     Card(
@@ -391,13 +486,22 @@ fun CamKesimApp() {
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text("Çekilen Fotoğraf", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    IconButton(onClick = {
+                                        val rotated = rotateBitmap(photoBitmap!!, 90f)
+                                        photoBitmap = rotated
+                                        runOcrOnBitmap(rotated)
+                                    }) {
+                                        Icon(Icons.Default.RotateRight, contentDescription = "90° Döndür")
+                                    }
                                     TextButton(onClick = { launchCamera() }) {
                                         Text("Yeniden Çek", fontSize = 12.sp)
                                     }
                                     TextButton(onClick = {
                                         photoBitmap = null
                                         photoUri = null
+                                        ocrRawText = ""
+                                        ocrCandidates.clear()
                                     }) {
                                         Text("Kaldır", color = Color(0xFFF87171), fontSize = 12.sp)
                                     }
@@ -406,12 +510,87 @@ fun CamKesimApp() {
                             Image(
                                 bitmap = photoBitmap!!.asImageBitmap(),
                                 contentDescription = "Kamera önizleme",
-                                contentScale = ContentScale.Crop,
+                                contentScale = ContentScale.Fit,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(180.dp)
+                                    .height(190.dp)
+                                    .background(Color(0xFF0F172A), RoundedCornerShape(8.dp))
                                     .clip(RoundedCornerShape(8.dp))
                             )
+
+                            if (isRecognizing) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Text("Fotoğraftan ölçüler okunuyor...", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                }
+                            } else if (ocrCandidates.isNotEmpty()) {
+                                Text(
+                                    "Okunan Ölçüler (onaylayıp ekle):",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF34D399)
+                                )
+                                ocrCandidates.forEach { cand ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(Color(0xFF0F172A), RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "${fmt(cand.width)} × ${fmt(cand.height)} cm (${cand.qty} adet)",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                glassRows.add(
+                                                    GlassInputRow(
+                                                        id = System.nanoTime(),
+                                                        width = cand.width,
+                                                        height = cand.height,
+                                                        qty = cand.qty
+                                                    )
+                                                )
+                                                ocrCandidates.remove(cand)
+                                            }
+                                        ) {
+                                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Ekle", fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                                Button(
+                                    onClick = {
+                                        ocrCandidates.forEach { cand ->
+                                            glassRows.add(
+                                                GlassInputRow(
+                                                    id = System.nanoTime() + glassRows.size,
+                                                    width = cand.width,
+                                                    height = cand.height,
+                                                    qty = cand.qty
+                                                )
+                                            )
+                                        }
+                                        ocrCandidates.clear()
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Tüm Okunanları Listeye Aktar")
+                                }
+                            } else if (ocrRawText.isNotBlank()) {
+                                Text(
+                                    "Otomatik ölçü bulunamadı; sağ üstten 90° döndürüp tekrar dene.",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFFFBBF24)
+                                )
+                            }
                         }
                     }
                 }
