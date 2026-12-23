@@ -1,9 +1,11 @@
 package com.aydeniz.camkesim
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -22,12 +24,14 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardHide
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RotateRight
@@ -43,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -56,6 +61,7 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -217,6 +223,289 @@ private fun loadBitmapFromUri(context: Context, uri: Uri): Bitmap? {
             BitmapFactory.decodeStream(stream)
         }
     }.getOrNull()
+}
+
+// --- Çizim Motoru (Ekran + JPG + PDF ortak) ---
+private fun drawSheetOnCanvas(
+    canvas: android.graphics.Canvas,
+    sheet: SheetResult,
+    leftOffset: Float,
+    topOffset: Float,
+    drawW: Float,
+    drawH: Float
+) {
+    val scaleX = drawW / sheet.sheetW.toFloat()
+    val scaleY = drawH / sheet.sheetH.toFloat()
+
+    val bgPaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.parseColor("#0F172A")
+        style = android.graphics.Paint.Style.FILL
+    }
+    canvas.drawRect(leftOffset, topOffset, leftOffset + drawW, topOffset + drawH, bgPaint)
+
+    val wastePaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.argb(190, 30, 41, 59)
+        style = android.graphics.Paint.Style.FILL
+    }
+    val wasteLabelPaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.argb(215, 226, 232, 240)
+        textAlign = android.graphics.Paint.Align.CENTER
+        isAntiAlias = true
+        isFakeBoldText = true
+    }
+    val wasteDimPaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.argb(175, 148, 163, 184)
+        textAlign = android.graphics.Paint.Align.CENTER
+        isAntiAlias = true
+    }
+
+    sheet.wasteRects.forEach { wr ->
+        val l = leftOffset + (wr.x * scaleX).toFloat()
+        val t = topOffset + (wr.y * scaleY).toFloat()
+        val w = (wr.w * scaleX).toFloat()
+        val h = (wr.h * scaleY).toFloat()
+        canvas.drawRect(l, t, l + w, t + h, wastePaint)
+
+        val minDim = min(w, h)
+        if (minDim > 22f && max(w, h) > 46f) {
+            val titleSize = (minDim * 0.25f).coerceIn(13f, 26f)
+            val dimSize = (minDim * 0.18f).coerceIn(10f, 19f)
+            wasteLabelPaint.textSize = titleSize
+            wasteDimPaint.textSize = dimSize
+            val cx = l + w / 2f
+            val cy = t + h / 2f
+            canvas.drawText("Fire", cx, cy - 2f, wasteLabelPaint)
+            if (minDim > 40f) {
+                canvas.drawText("${fmt(wr.w)}×${fmt(wr.h)}", cx, cy + dimSize + 2f, wasteDimPaint)
+            }
+        }
+    }
+
+    val pieceFillPaint = android.graphics.Paint().apply {
+        style = android.graphics.Paint.Style.FILL
+    }
+    val pieceStrokePaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.WHITE
+        style = android.graphics.Paint.Style.STROKE
+        strokeWidth = 2f
+    }
+    val labelPaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.WHITE
+        textAlign = android.graphics.Paint.Align.CENTER
+        isAntiAlias = true
+        isFakeBoldText = true
+    }
+    val dimPaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.argb(235, 241, 245, 249)
+        textAlign = android.graphics.Paint.Align.CENTER
+        isAntiAlias = true
+    }
+
+    sheet.placed.forEach { pp ->
+        val l = leftOffset + (pp.x * scaleX).toFloat()
+        val t = topOffset + (pp.y * scaleY).toFloat()
+        val w = (pp.w * scaleX).toFloat()
+        val h = (pp.h * scaleY).toFloat()
+
+        pieceFillPaint.color = pp.piece.color.copy(alpha = 0.88f).toArgb()
+        canvas.drawRect(l, t, l + w, t + h, pieceFillPaint)
+        canvas.drawRect(l, t, l + w, t + h, pieceStrokePaint)
+
+        val minDim = min(w, h)
+        if (minDim > 26f) {
+            val titleSize = (minDim * 0.24f).coerceIn(16f, 34f)
+            val dimSize = (minDim * 0.18f).coerceIn(12f, 24f)
+            labelPaint.textSize = titleSize
+            dimPaint.textSize = dimSize
+            val cx = l + w / 2f
+            val cy = t + h / 2f
+            canvas.drawText(pp.piece.label, cx, cy - 2f, labelPaint)
+            canvas.drawText("${fmt(pp.w)}×${fmt(pp.h)}", cx, cy + dimSize + 2f, dimPaint)
+        }
+    }
+
+    val cutPaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.parseColor("#FDE047")
+        strokeWidth = 3f
+        isAntiAlias = true
+    }
+    sheet.cutLines.forEach { line ->
+        canvas.drawLine(
+            leftOffset + (line.x1 * scaleX).toFloat(),
+            topOffset + (line.y1 * scaleY).toFloat(),
+            leftOffset + (line.x2 * scaleX).toFloat(),
+            topOffset + (line.y2 * scaleY).toFloat(),
+            cutPaint
+        )
+    }
+
+    val borderPaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.parseColor("#94A3B8")
+        style = android.graphics.Paint.Style.STROKE
+        strokeWidth = 2.5f
+    }
+    canvas.drawRect(leftOffset, topOffset, leftOffset + drawW, topOffset + drawH, borderPaint)
+}
+
+private fun renderSheetBitmap(sheet: SheetResult, isDoubleGlass: Boolean): Bitmap {
+    val bmpW = 1600
+    val aspect = (sheet.sheetH / sheet.sheetW).coerceIn(0.35, 2.2)
+    val headerH = 120
+    val pad = 32
+    val canvasH = (bmpW * aspect).toInt() + headerH + pad * 2
+
+    val bitmap = Bitmap.createBitmap(bmpW, canvasH, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bitmap)
+    canvas.drawColor(android.graphics.Color.parseColor("#0F172A"))
+
+    val titlePaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.WHITE
+        textSize = 36f
+        isFakeBoldText = true
+        isAntiAlias = true
+    }
+    val subPaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.parseColor("#CBD5E1")
+        textSize = 24f
+        isAntiAlias = true
+    }
+
+    val modeText = if (isDoubleGlass) "Çift Cam" else "Tek Cam"
+    val wasteStr = String.format(Locale("tr", "TR"), "%.1f", sheet.wastePercent)
+    canvas.drawText(
+        "Aydeniz Metal • Tabaka ${sheet.sheetIndex} (${fmt(sheet.sheetW)}×${fmt(sheet.sheetH)} cm)",
+        pad.toFloat(),
+        62f,
+        titlePaint
+    )
+    canvas.drawText(
+        "$modeText • ${sheet.placed.size} parça • Fire: %$wasteStr • Dönüş Yok",
+        pad.toFloat(),
+        98f,
+        subPaint
+    )
+
+    drawSheetOnCanvas(
+        canvas = canvas,
+        sheet = sheet,
+        leftOffset = pad.toFloat(),
+        topOffset = headerH.toFloat(),
+        drawW = (bmpW - pad * 2).toFloat(),
+        drawH = (canvasH - headerH - pad).toFloat()
+    )
+    return bitmap
+}
+
+private fun exportSheetJpgAndShare(
+    context: Context,
+    sheet: SheetResult,
+    isDoubleGlass: Boolean,
+    onResult: (String) -> Unit
+) {
+    runCatching {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val file = File(dir, "cam_kesim_tabaka_${sheet.sheetIndex}.jpg")
+        val bitmap = renderSheetBitmap(sheet, isDoubleGlass)
+        FileOutputStream(file).use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        }
+        bitmap.recycle()
+
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "Tabaka ${sheet.sheetIndex} JPG Paylaş / Yazdır"))
+        onResult("Tabaka ${sheet.sheetIndex} JPG hazırlandı")
+    }.onFailure {
+        onResult("JPG oluşturulamadı: ${it.localizedMessage ?: "hata"}")
+    }
+}
+
+private fun exportSheetsPdfAndShare(
+    context: Context,
+    sheets: List<SheetResult>,
+    isDoubleGlass: Boolean,
+    onResult: (String) -> Unit
+) {
+    runCatching {
+        val pdf = PdfDocument()
+        val pageW = 842 // A4 yatay (pt)
+        val pageH = 595
+        val margin = 28f
+
+        val titlePaint = android.graphics.Paint().apply {
+            color = android.graphics.Color.WHITE
+            textSize = 18f
+            isFakeBoldText = true
+            isAntiAlias = true
+        }
+        val subPaint = android.graphics.Paint().apply {
+            color = android.graphics.Color.parseColor("#CBD5E1")
+            textSize = 12f
+            isAntiAlias = true
+        }
+
+        sheets.forEachIndexed { idx, sheet ->
+            val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, idx + 1).create()
+            val page = pdf.startPage(pageInfo)
+            val canvas = page.canvas
+
+            canvas.drawColor(android.graphics.Color.parseColor("#0F172A"))
+            val modeText = if (isDoubleGlass) "Çift Cam" else "Tek Cam"
+            val wasteStr = String.format(Locale("tr", "TR"), "%.1f", sheet.wastePercent)
+            canvas.drawText(
+                "Aydeniz Metal — Tabaka ${sheet.sheetIndex}/${sheets.size} (${fmt(sheet.sheetW)}×${fmt(sheet.sheetH)} cm)",
+                margin,
+                margin + 18f,
+                titlePaint
+            )
+            canvas.drawText(
+                "$modeText • ${sheet.placed.size} parça • Fire: %$wasteStr • Boydan boya giyotin (dönüşsüz)",
+                margin,
+                margin + 38f,
+                subPaint
+            )
+
+            val top = margin + 54f
+            val availW = pageW - margin * 2f
+            val availH = pageH - top - margin
+            val ratio = (sheet.sheetW / sheet.sheetH).toFloat()
+
+            val drawW: Float
+            val drawH: Float
+            if (availW / availH > ratio) {
+                drawH = availH
+                drawW = drawH * ratio
+            } else {
+                drawW = availW
+                drawH = drawW / ratio
+            }
+            val left = margin + (availW - drawW) / 2f
+            val finalTop = top + (availH - drawH) / 2f
+
+            drawSheetOnCanvas(canvas, sheet, left, finalTop, drawW, drawH)
+            pdf.finishPage(page)
+        }
+
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val file = File(dir, "cam_kesim_plan_${System.currentTimeMillis()}.pdf")
+        FileOutputStream(file).use { out -> pdf.writeTo(out) }
+        pdf.close()
+
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "Kesim Planı PDF Paylaş / Yazdır"))
+        onResult("PDF hazırlandı (${sheets.size} sayfa)")
+    }.onFailure {
+        onResult("PDF oluşturulamadı: ${it.localizedMessage ?: "hata"}")
+    }
 }
 
 private fun extractDimensionsFromOcrText(rawText: String): List<ParsedDimCandidate> {
@@ -437,8 +726,8 @@ fun CamKesimApp() {
     var isDoubleGlass by remember { mutableStateOf(prefs.getBoolean("is_double_glass", true)) }
 
     var showSettings by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
 
-    // Tek satır En × Boy ve Adet girişi + özel numerik tuş takımı
     var combinedInput by remember { mutableStateOf("") }
     var inputQty by remember { mutableStateOf("1") }
     var qtyTouched by remember { mutableStateOf(false) }
@@ -449,7 +738,6 @@ fun CamKesimApp() {
     var resultSheets by remember { mutableStateOf<List<SheetResult>>(emptyList()) }
     var unplaceablePieces by remember { mutableStateOf<List<CutPiece>>(emptyList()) }
 
-    // Kamera + cihaz içi ML Kit OCR
     var photoUri by remember { mutableStateOf<Uri?>(null) }
     var pendingUri by remember { mutableStateOf<Uri?>(null) }
     var photoBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -530,20 +818,10 @@ fun CamKesimApp() {
         when (activeKeypad) {
             KeypadTarget.COMBINED -> {
                 when (token) {
-                    "BACK" -> {
-                        if (combinedInput.isNotEmpty()) {
-                            combinedInput = combinedInput.dropLast(1)
-                        }
-                    }
-                    "SPACE" -> {
-                        if (combinedInput.isNotEmpty() && !combinedInput.endsWith(" ")) {
-                            combinedInput += " "
-                        }
-                    }
-                    "MUL" -> {
-                        if (combinedInput.isNotEmpty() && !combinedInput.contains("×") && !combinedInput.endsWith(" ")) {
-                            combinedInput += "×"
-                        }
+                    "BACK" -> if (combinedInput.isNotEmpty()) combinedInput = combinedInput.dropLast(1)
+                    "SPACE" -> if (combinedInput.isNotEmpty() && !combinedInput.endsWith(" ")) combinedInput += " "
+                    "MUL" -> if (combinedInput.isNotEmpty() && !combinedInput.contains("×") && !combinedInput.endsWith(" ")) {
+                        combinedInput += "×"
                     }
                     "COMMA" -> {
                         val lastToken = combinedInput.substringAfterLast(" ").substringAfterLast("×")
@@ -551,9 +829,7 @@ fun CamKesimApp() {
                             combinedInput += if (lastToken.isEmpty()) "0," else ","
                         }
                     }
-                    else -> {
-                        combinedInput += token
-                    }
+                    else -> combinedInput += token
                 }
             }
             KeypadTarget.QTY -> {
@@ -592,6 +868,7 @@ fun CamKesimApp() {
         val (sheets, unplaceable) = packSheetsGuillotineNoRotate(sheetW, sheetH, pieces)
         resultSheets = sheets
         unplaceablePieces = unplaceable
+        statusMessage = null
     }
 
     Scaffold(
@@ -636,6 +913,20 @@ fun CamKesimApp() {
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (statusMessage != null) {
+                item {
+                    Text(
+                        statusMessage!!,
+                        fontSize = 12.sp,
+                        color = Color(0xFF34D399),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF064E3B), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
             if (photoBitmap != null) {
                 item {
                     Card(
@@ -959,31 +1250,56 @@ fun CamKesimApp() {
                         colors = CardDefaults.cardColors(containerColor = Color(0xFF0C4A6E)),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column {
-                                Text("Toplam Tabaka", fontSize = 12.sp, color = Color(0xFFBAE6FD))
-                                Text("${resultSheets.size} Adet", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column {
+                                    Text("Toplam Tabaka", fontSize = 12.sp, color = Color(0xFFBAE6FD))
+                                    Text("${resultSheets.size} Adet", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text("Ortalama Fire", fontSize = 12.sp, color = Color(0xFFBAE6FD))
+                                    Text(
+                                        "%${String.format(Locale("tr", "TR"), "%.1f", totalWaste)}",
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF34D399)
+                                    )
+                                }
                             }
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text("Ortalama Fire", fontSize = 12.sp, color = Color(0xFFBAE6FD))
-                                Text(
-                                    "%${String.format(Locale("tr", "TR"), "%.1f", totalWaste)}",
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF34D399)
-                                )
+                            Button(
+                                onClick = {
+                                    exportSheetsPdfAndShare(context, resultSheets, isDoubleGlass) { msg ->
+                                        statusMessage = msg
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Tüm Tabakaları PDF Çıktısı Al")
                             }
                         }
                     }
                 }
 
                 itemsIndexed(resultSheets) { _, sheet ->
-                    SheetCard(sheet)
+                    SheetCard(
+                        sheet = sheet,
+                        onExportJpg = {
+                            exportSheetJpgAndShare(context, sheet, isDoubleGlass) { msg ->
+                                statusMessage = msg
+                            }
+                        }
+                    )
                 }
             }
         }
@@ -1179,19 +1495,30 @@ private fun KeypadKey(
 }
 
 @Composable
-fun SheetCard(sheet: SheetResult) {
+fun SheetCard(sheet: SheetResult, onExportJpg: () -> Unit) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(12.dp)
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Tabaka ${sheet.sheetIndex}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Text(
-                    "${sheet.placed.size} parça • Fire: %${String.format(Locale("tr", "TR"), "%.1f", sheet.wastePercent)}",
-                    fontSize = 13.sp,
-                    color = Color(0xFF94A3B8)
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("Tabaka ${sheet.sheetIndex}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(
+                        "${sheet.placed.size} parça • Fire: %${String.format(Locale("tr", "TR"), "%.1f", sheet.wastePercent)}",
+                        fontSize = 13.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+                OutlinedButton(onClick = onExportJpg) {
+                    Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("JPG", fontSize = 12.sp)
+                }
             }
 
             val aspectRatio = (sheet.sheetW / sheet.sheetH).toFloat().coerceIn(0.4f, 3.0f)
@@ -1203,114 +1530,14 @@ fun SheetCard(sheet: SheetResult) {
                     .border(1.dp, Color(0xFF475569), RoundedCornerShape(6.dp))
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val scaleX = size.width / sheet.sheetW.toFloat()
-                    val scaleY = size.height / sheet.sheetH.toFloat()
-
-                    val wasteLabelPaint = android.graphics.Paint().apply {
-                        color = android.graphics.Color.argb(195, 226, 232, 240)
-                        textAlign = android.graphics.Paint.Align.CENTER
-                        isAntiAlias = true
-                        isFakeBoldText = true
-                    }
-                    val wasteDimPaint = android.graphics.Paint().apply {
-                        color = android.graphics.Color.argb(155, 148, 163, 184)
-                        textAlign = android.graphics.Paint.Align.CENTER
-                        isAntiAlias = true
-                    }
-
-                    // 1. Kullanılmayan (Fire) bölgeler
-                    sheet.wasteRects.forEach { wr ->
-                        val left = (wr.x * scaleX).toFloat()
-                        val top = (wr.y * scaleY).toFloat()
-                        val w = (wr.w * scaleX).toFloat()
-                        val h = (wr.h * scaleY).toFloat()
-
-                        drawRect(
-                            color = Color(0xFF1E293B).copy(alpha = 0.75f),
-                            topLeft = Offset(left, top),
-                            size = Size(w, h)
-                        )
-
-                        val minDim = min(w, h)
-                        if (minDim > 22f && max(w, h) > 46f) {
-                            val titleSize = (minDim * 0.25f).coerceIn(14f, 28f)
-                            val dimSize = (minDim * 0.18f).coerceIn(11f, 20f)
-                            wasteLabelPaint.textSize = titleSize
-                            wasteDimPaint.textSize = dimSize
-
-                            val cx = left + w / 2f
-                            val cy = top + h / 2f
-                            drawContext.canvas.nativeCanvas.drawText("Fire", cx, cy - 2f, wasteLabelPaint)
-                            if (minDim > 40f) {
-                                drawContext.canvas.nativeCanvas.drawText(
-                                    "${fmt(wr.w)}×${fmt(wr.h)}",
-                                    cx,
-                                    cy + dimSize + 2f,
-                                    wasteDimPaint
-                                )
-                            }
-                        }
-                    }
-
-                    val labelPaint = android.graphics.Paint().apply {
-                        color = android.graphics.Color.WHITE
-                        textAlign = android.graphics.Paint.Align.CENTER
-                        isAntiAlias = true
-                        isFakeBoldText = true
-                    }
-                    val dimPaint = android.graphics.Paint().apply {
-                        color = android.graphics.Color.argb(230, 241, 245, 249)
-                        textAlign = android.graphics.Paint.Align.CENTER
-                        isAntiAlias = true
-                    }
-
-                    // 2. Kesilecek cam parçaları
-                    sheet.placed.forEach { pp ->
-                        val left = (pp.x * scaleX).toFloat()
-                        val top = (pp.y * scaleY).toFloat()
-                        val w = (pp.w * scaleX).toFloat()
-                        val h = (pp.h * scaleY).toFloat()
-
-                        drawRect(
-                            color = pp.piece.color.copy(alpha = 0.85f),
-                            topLeft = Offset(left, top),
-                            size = Size(w, h)
-                        )
-                        drawRect(
-                            color = Color.White,
-                            topLeft = Offset(left, top),
-                            size = Size(w, h),
-                            style = Stroke(width = 2f)
-                        )
-
-                        val minDim = min(w, h)
-                        if (minDim > 26f) {
-                            val titleSize = (minDim * 0.24f).coerceIn(18f, 36f)
-                            val dimSize = (minDim * 0.18f).coerceIn(14f, 26f)
-                            labelPaint.textSize = titleSize
-                            dimPaint.textSize = dimSize
-
-                            val cx = left + w / 2f
-                            val cy = top + h / 2f
-                            drawContext.canvas.nativeCanvas.drawText(pp.piece.label, cx, cy - 2f, labelPaint)
-                            drawContext.canvas.nativeCanvas.drawText(
-                                "${fmt(pp.w)}×${fmt(pp.h)}",
-                                cx,
-                                cy + dimSize + 2f,
-                                dimPaint
-                            )
-                        }
-                    }
-
-                    // 3. Boydan boya kesim çizgileri
-                    sheet.cutLines.forEach { line ->
-                        drawLine(
-                            color = Color(0xFFFDE047),
-                            start = Offset((line.x1 * scaleX).toFloat(), (line.y1 * scaleY).toFloat()),
-                            end = Offset((line.x2 * scaleX).toFloat(), (line.y2 * scaleY).toFloat()),
-                            strokeWidth = 3f
-                        )
-                    }
+                    drawSheetOnCanvas(
+                        canvas = drawContext.canvas.nativeCanvas,
+                        sheet = sheet,
+                        leftOffset = 0f,
+                        topOffset = 0f,
+                        drawW = size.width,
+                        drawH = size.height
+                    )
                 }
             }
         }
