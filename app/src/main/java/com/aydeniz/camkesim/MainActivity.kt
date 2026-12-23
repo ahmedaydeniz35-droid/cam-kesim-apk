@@ -1,10 +1,16 @@
 package com.aydeniz.camkesim
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -14,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
@@ -21,16 +28,21 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import java.io.File
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -134,6 +146,14 @@ private fun fmt(v: Double): String {
     }
 }
 
+private fun loadBitmapFromUri(context: Context, uri: Uri): Bitmap? {
+    return runCatching {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream)
+        }
+    }.getOrNull()
+}
+
 private val pozColors = listOf(
     Color(0xFF0284C7),
     Color(0xFF059669),
@@ -164,7 +184,6 @@ private fun packSheetsGuillotineNoRotate(
         }
     }
 
-    // Boyu büyük olanları önce yerleştirmek şerit firesini azaltır
     remaining.sortWith(compareByDescending<CutPiece> { it.height }.thenByDescending { it.width })
 
     val sheets = mutableListOf<SheetResult>()
@@ -275,6 +294,33 @@ fun CamKesimApp() {
     var resultSheets by remember { mutableStateOf<List<SheetResult>>(emptyList()) }
     var unplaceablePieces by remember { mutableStateOf<List<CutPiece>>(emptyList()) }
 
+    // API'siz sistem kamerası (FileProvider + TakePicture)
+    var photoUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingUri by remember { mutableStateOf<Uri?>(null) }
+    var photoBitmap by remember { mutableStateOf<Bitmap?>(null) }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        if (success) {
+            val captured = pendingUri
+            photoUri = captured
+            photoBitmap = captured?.let { loadBitmapFromUri(context, it) }
+        }
+    }
+
+    fun launchCamera() {
+        val imagesDir = File(context.cacheDir, "images").apply { mkdirs() }
+        val imageFile = File(imagesDir, "cam_${System.currentTimeMillis()}.jpg")
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            imageFile
+        )
+        pendingUri = uri
+        takePictureLauncher.launch(uri)
+    }
+
     fun calculate() {
         val pieces = mutableListOf<CutPiece>()
         var currentPoz = 1
@@ -310,6 +356,9 @@ fun CamKesimApp() {
                     }
                 },
                 actions = {
+                    IconButton(onClick = { launchCamera() }) {
+                        Icon(Icons.Default.CameraAlt, contentDescription = "Kamera")
+                    }
                     IconButton(onClick = { showSettings = true }) {
                         Icon(Icons.Default.Settings, contentDescription = "Ayarlar")
                     }
@@ -325,6 +374,49 @@ fun CamKesimApp() {
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Çekilen referans fotoğraf önizlemesi (varsa)
+            if (photoBitmap != null) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Çekilen Fotoğraf", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = { launchCamera() }) {
+                                        Text("Yeniden Çek", fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = {
+                                        photoBitmap = null
+                                        photoUri = null
+                                    }) {
+                                        Text("Kaldır", color = Color(0xFFF87171), fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                            Image(
+                                bitmap = photoBitmap!!.asImageBitmap(),
+                                contentDescription = "Kamera önizleme",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(180.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                            )
+                        }
+                    }
+                }
+            }
+
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
