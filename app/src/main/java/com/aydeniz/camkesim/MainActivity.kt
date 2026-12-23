@@ -14,6 +14,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -21,9 +23,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardHide
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RotateRight
@@ -43,6 +47,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -97,6 +102,12 @@ data class ParsedDimCandidate(
     val rawLine: String
 )
 
+data class ParsedQuickEntry(
+    val width: Double,
+    val height: Double,
+    val qty: Int
+)
+
 data class CutPiece(
     val label: String,
     val pozNumber: Int,
@@ -146,6 +157,12 @@ private data class Strip(
     var cursorX: Double
 )
 
+private enum class KeypadTarget {
+    NONE,
+    COMBINED,
+    QTY
+}
+
 // --- Yardımcı Fonksiyonlar ---
 private fun parseDecimal(text: String): Double? {
     val normalized = text.trim().replace(",", ".")
@@ -159,6 +176,32 @@ private fun fmt(v: Double): String {
     } else {
         String.format(Locale("tr", "TR"), "%.1f", v)
     }
+}
+
+private fun parseQuickEntry(combinedText: String, fallbackQtyText: String): ParsedQuickEntry? {
+    val cleaned = combinedText
+        .replace('×', 'x')
+        .replace('X', 'x')
+        .replace('*', 'x')
+        .replace('/', 'x')
+        .trim()
+
+    if (cleaned.isEmpty()) return null
+
+    val parts = cleaned.split(Regex("""\s+""")).filter { it.isNotBlank() }
+    val dimsPart = parts.firstOrNull() ?: return null
+    val dims = dimsPart.split("x")
+    if (dims.size != 2) return null
+
+    val w = parseDecimal(dims[0]) ?: return null
+    val h = parseDecimal(dims[1]) ?: return null
+
+    val qty = when {
+        parts.size >= 2 -> parts[1].toIntOrNull()?.coerceAtLeast(1) ?: return null
+        fallbackQtyText.isNotBlank() -> fallbackQtyText.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        else -> 1
+    }
+    return ParsedQuickEntry(w, h, qty)
 }
 
 private fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
@@ -395,9 +438,11 @@ fun CamKesimApp() {
 
     var showSettings by remember { mutableStateOf(false) }
 
-    var inputW by remember { mutableStateOf("") }
-    var inputH by remember { mutableStateOf("") }
+    // Tek satır En × Boy ve Adet girişi + özel numerik tuş takımı
+    var combinedInput by remember { mutableStateOf("") }
     var inputQty by remember { mutableStateOf("1") }
+    var qtyTouched by remember { mutableStateOf(false) }
+    var activeKeypad by remember { mutableStateOf(KeypadTarget.NONE) }
     var inputError by remember { mutableStateOf<String?>(null) }
 
     val glassRows = remember { mutableStateListOf<GlassInputRow>() }
@@ -459,6 +504,75 @@ fun CamKesimApp() {
         takePictureLauncher.launch(uri)
     }
 
+    fun addCurrentInput(): Boolean {
+        val parsed = parseQuickEntry(combinedInput, inputQty)
+        if (parsed == null) {
+            inputError = "Örn: 60×84 veya 43×72,6 2 girin"
+            return false
+        }
+        glassRows.add(
+            GlassInputRow(
+                id = System.nanoTime(),
+                width = parsed.width,
+                height = parsed.height,
+                qty = parsed.qty
+            )
+        )
+        combinedInput = ""
+        inputQty = "1"
+        qtyTouched = false
+        inputError = null
+        return true
+    }
+
+    fun onKeypadToken(token: String) {
+        inputError = null
+        when (activeKeypad) {
+            KeypadTarget.COMBINED -> {
+                when (token) {
+                    "BACK" -> {
+                        if (combinedInput.isNotEmpty()) {
+                            combinedInput = combinedInput.dropLast(1)
+                        }
+                    }
+                    "SPACE" -> {
+                        if (combinedInput.isNotEmpty() && !combinedInput.endsWith(" ")) {
+                            combinedInput += " "
+                        }
+                    }
+                    "MUL" -> {
+                        if (combinedInput.isNotEmpty() && !combinedInput.contains("×") && !combinedInput.endsWith(" ")) {
+                            combinedInput += "×"
+                        }
+                    }
+                    "COMMA" -> {
+                        val lastToken = combinedInput.substringAfterLast(" ").substringAfterLast("×")
+                        if (!lastToken.contains(",")) {
+                            combinedInput += if (lastToken.isEmpty()) "0," else ","
+                        }
+                    }
+                    else -> {
+                        combinedInput += token
+                    }
+                }
+            }
+            KeypadTarget.QTY -> {
+                when (token) {
+                    "BACK" -> {
+                        qtyTouched = true
+                        inputQty = if (inputQty.length > 1) inputQty.dropLast(1) else "1"
+                    }
+                    "SPACE", "MUL", "COMMA" -> Unit
+                    else -> {
+                        inputQty = if (!qtyTouched) token else inputQty + token
+                        qtyTouched = true
+                    }
+                }
+            }
+            KeypadTarget.NONE -> Unit
+        }
+    }
+
     fun calculate() {
         val pieces = mutableListOf<CutPiece>()
         var currentPoz = 1
@@ -503,6 +617,16 @@ fun CamKesimApp() {
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
             )
+        },
+        bottomBar = {
+            if (activeKeypad != KeypadTarget.NONE) {
+                NumericCutKeypad(
+                    target = activeKeypad,
+                    onToken = { onKeypadToken(it) },
+                    onAdd = { addCurrentInput() },
+                    onClose = { activeKeypad = KeypadTarget.NONE }
+                )
+            }
         }
     ) { padding ->
         LazyColumn(
@@ -669,49 +793,70 @@ fun CamKesimApp() {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            OutlinedTextField(
-                                value = inputW,
-                                onValueChange = { inputW = it; inputError = null },
-                                label = { Text("En") },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedTextField(
-                                value = inputH,
-                                onValueChange = { inputH = it; inputError = null },
-                                label = { Text("Boy") },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedTextField(
-                                value = inputQty,
-                                onValueChange = { inputQty = it.filter { ch -> ch.isDigit() } },
-                                label = { Text("Adet") },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.width(72.dp)
-                            )
+                            Box(modifier = Modifier.weight(1f)) {
+                                OutlinedTextField(
+                                    value = combinedInput,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("En × Boy") },
+                                    placeholder = { Text("60×84 2") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(
+                                            width = if (activeKeypad == KeypadTarget.COMBINED) 2.dp else 0.dp,
+                                            color = if (activeKeypad == KeypadTarget.COMBINED) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                            shape = RoundedCornerShape(4.dp)
+                                        )
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) {
+                                            activeKeypad = KeypadTarget.COMBINED
+                                            inputError = null
+                                        }
+                                )
+                            }
+
+                            Box(modifier = Modifier.width(84.dp)) {
+                                OutlinedTextField(
+                                    value = inputQty,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("Adet") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(
+                                            width = if (activeKeypad == KeypadTarget.QTY) 2.dp else 0.dp,
+                                            color = if (activeKeypad == KeypadTarget.QTY) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                            shape = RoundedCornerShape(4.dp)
+                                        )
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) {
+                                            activeKeypad = KeypadTarget.QTY
+                                            qtyTouched = false
+                                            inputError = null
+                                        }
+                                )
+                            }
                         }
                         if (inputError != null) {
                             Text(inputError!!, color = Color(0xFFF87171), fontSize = 12.sp)
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                onClick = {
-                                    val w = parseDecimal(inputW)
-                                    val h = parseDecimal(inputH)
-                                    val q = inputQty.toIntOrNull()?.coerceAtLeast(1) ?: 1
-                                    if (w == null || h == null) {
-                                        inputError = "Geçerli en ve boy girin (örn: 45,3)"
-                                    } else {
-                                        glassRows.add(GlassInputRow(System.nanoTime(), w, h, q))
-                                        inputW = ""
-                                        inputH = ""
-                                        inputQty = "1"
-                                    }
-                                },
+                                onClick = { addCurrentInput() },
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -719,7 +864,10 @@ fun CamKesimApp() {
                                 Text("Ekle")
                             }
                             Button(
-                                onClick = { calculate() },
+                                onClick = {
+                                    activeKeypad = KeypadTarget.NONE
+                                    calculate()
+                                },
                                 enabled = glassRows.isNotEmpty(),
                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
                                 modifier = Modifier.weight(1f)
@@ -912,6 +1060,121 @@ fun CamKesimApp() {
                 TextButton(onClick = { showSettings = false }) { Text("İptal") }
             }
         )
+    }
+}
+
+@Composable
+private fun NumericCutKeypad(
+    target: KeypadTarget,
+    onToken: (String) -> Unit,
+    onAdd: () -> Unit,
+    onClose: () -> Unit
+) {
+    Surface(
+        color = Color(0xFF0B1220),
+        tonalElevation = 8.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, Color(0xFF334155))
+    ) {
+        Column(
+            modifier = Modifier
+                .navigationBarsPadding()
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                KeypadKey("×", Modifier.weight(1f), Color(0xFF0369A1), enabled = target == KeypadTarget.COMBINED) {
+                    onToken("MUL")
+                }
+                KeypadKey("Boşluk", Modifier.weight(1.4f), Color(0xFF334155), enabled = target == KeypadTarget.COMBINED) {
+                    onToken("SPACE")
+                }
+                KeypadKey(",", Modifier.weight(0.9f), Color(0xFF334155), enabled = target == KeypadTarget.COMBINED) {
+                    onToken("COMMA")
+                }
+                Surface(
+                    color = Color(0xFF1E293B),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .weight(0.9f)
+                        .height(44.dp)
+                        .clickable { onToken("BACK") }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.AutoMirrored.Filled.Backspace, contentDescription = "Sil", tint = Color.White)
+                    }
+                }
+                Surface(
+                    color = Color(0xFF1E293B),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .width(48.dp)
+                        .height(44.dp)
+                        .clickable { onClose() }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.KeyboardHide, contentDescription = "Kapat", tint = Color(0xFF94A3B8))
+                    }
+                }
+            }
+
+            val rows = listOf(
+                listOf("7", "8", "9"),
+                listOf("4", "5", "6"),
+                listOf("1", "2", "3")
+            )
+            rows.forEach { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    row.forEach { digit ->
+                        KeypadKey(digit, Modifier.weight(1f), Color(0xFF1E293B)) {
+                            onToken(digit)
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                KeypadKey("0", Modifier.weight(1f), Color(0xFF1E293B)) { onToken("0") }
+                KeypadKey("Ekle", Modifier.weight(2f), Color(0xFF059669)) { onAdd() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeypadKey(
+    label: String,
+    modifier: Modifier,
+    containerColor: Color,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (enabled) containerColor else containerColor.copy(alpha = 0.35f),
+        shape = RoundedCornerShape(8.dp),
+        modifier = modifier
+            .height(46.dp)
+            .clickable(enabled = enabled) { onClick() }
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                color = if (enabled) Color.White else Color(0xFF94A3B8),
+                fontSize = if (label.length > 2) 14.sp else 19.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+        }
     }
 }
 
