@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
@@ -47,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
 import java.util.Locale
@@ -160,8 +162,9 @@ private fun fmt(v: Double): String {
 }
 
 private fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
-    if (degrees % 360f == 0f) return bitmap
-    val matrix = Matrix().apply { postRotate(degrees) }
+    val deg = ((degrees % 360f) + 360f) % 360f
+    if (deg == 0f) return bitmap
+    val matrix = Matrix().apply { postRotate(deg) }
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
 }
 
@@ -176,42 +179,89 @@ private fun loadBitmapFromUri(context: Context, uri: Uri): Bitmap? {
 private fun extractDimensionsFromOcrText(rawText: String): List<ParsedDimCandidate> {
     val results = mutableListOf<ParsedDimCandidate>()
     val seen = mutableSetOf<String>()
-    val pairRegex = Regex("""(\d+(?:[.,]\d+)?)\s*[xX×*]\s*(\d+(?:[.,]\d+)?)(?:\s*(?:adet|x|ad)?\s*(\d+))?""")
 
-    rawText.lines().forEach { line ->
-        val cleanedLine = line.trim()
-        if (cleanedLine.isEmpty()) return@forEach
+    val normalizedText = rawText
+        .replace('×', 'x')
+        .replace('X', 'x')
+        .replace('*', 'x')
+        .replace('/', 'x')
 
-        pairRegex.findAll(cleanedLine).forEach { match ->
+    val pairRegex = Regex("""(\d{1,3}(?:[.,]\d{1,2})?)\s*x\s*(\d{1,3}(?:[.,]\d{1,2})?)(?:\s*(?:adet|x|ad)?\s*(\d+))?""")
+
+    normalizedText.lines().forEach { line ->
+        val cleaned = line.trim()
+        if (cleaned.isEmpty()) return@forEach
+        pairRegex.findAll(cleaned).forEach { match ->
             val w = parseDecimal(match.groupValues[1])
             val h = parseDecimal(match.groupValues[2])
             val qty = match.groupValues.getOrNull(3)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
             if (w != null && h != null) {
                 val key = "${fmt(w)}x${fmt(h)}x$qty"
                 if (seen.add(key)) {
-                    results.add(ParsedDimCandidate(w, h, qty, cleanedLine))
+                    results.add(ParsedDimCandidate(w, h, qty, cleaned))
                 }
             }
         }
     }
 
-    // Satır sonları kopuksa tüm metinde eşleşme ara
     if (results.isEmpty()) {
-        val compact = rawText.replace("\n", " ")
-        pairRegex.findAll(compact).forEach { match ->
-            val w = parseDecimal(match.groupValues[1])
-            val h = parseDecimal(match.groupValues[2])
-            val qty = match.groupValues.getOrNull(3)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-            if (w != null && h != null) {
-                val key = "${fmt(w)}x${fmt(h)}x$qty"
-                if (seen.add(key)) {
-                    results.add(ParsedDimCandidate(w, h, qty, compact.trim()))
-                }
+        val nums = Regex("""\d{1,3}(?:[.,]\d{1,2})?""")
+            .findAll(normalizedText)
+            .mapNotNull { parseDecimal(it.value) }
+            .toList()
+
+        var i = 0
+        while (i + 1 < nums.size) {
+            val w = nums[i]
+            val h = nums[i + 1]
+            val key = "${fmt(w)}x${fmt(h)}x1"
+            if (seen.add(key)) {
+                results.add(ParsedDimCandidate(w, h, 1, "${fmt(w)}×${fmt(h)}"))
             }
+            i += 2
         }
     }
 
     return results
+}
+
+private fun recognizeBestAngle(
+    recognizer: TextRecognizer,
+    bitmap: Bitmap,
+    angles: List<Float> = listOf(0f, 90f, 270f),
+    index: Int = 0,
+    bestText: String = "",
+    bestScore: Int = -1,
+    onDone: (String) -> Unit
+) {
+    if (index >= angles.size) {
+        onDone(bestText)
+        return
+    }
+
+    val angle = angles[index]
+    val candidateBitmap = if (angle == 0f) bitmap else rotateBitmap(bitmap, angle)
+    val image = InputImage.fromBitmap(candidateBitmap, 0)
+
+    recognizer.process(image)
+        .addOnSuccessListener { visionText ->
+            val text = visionText.text.trim()
+            val dimsCount = extractDimensionsFromOcrText(text).size
+            val digitCount = text.count { it.isDigit() }
+            val score = dimsCount * 100 + digitCount
+
+            val nextBestText = if (score > bestScore) text else bestText
+            val nextBestScore = max(score, bestScore)
+
+            if (dimsCount >= 2) {
+                onDone(nextBestText)
+            } else {
+                recognizeBestAngle(recognizer, bitmap, angles, index + 1, nextBestText, nextBestScore, onDone)
+            }
+        }
+        .addOnFailureListener {
+            recognizeBestAngle(recognizer, bitmap, angles, index + 1, bestText, bestScore, onDone)
+        }
 }
 
 private val pozColors = listOf(
@@ -368,27 +418,19 @@ fun CamKesimApp() {
         onDispose { recognizer.close() }
     }
 
-    fun runOcrOnBitmap(bitmap: Bitmap) {
-        isRecognizing = true
+    fun applyOcrText(text: String) {
+        ocrRawText = text
+        val found = extractDimensionsFromOcrText(text)
         ocrCandidates.clear()
-        val image = InputImage.fromBitmap(bitmap, 0)
-        recognizer.process(image)
-            .addOnSuccessListener { visionText ->
-                ocrRawText = visionText.text
-                val found = extractDimensionsFromOcrText(visionText.text)
-                ocrCandidates.addAll(found)
-                if (found.isNotEmpty()) {
-                    inputW = fmt(found.first().width)
-                    inputH = fmt(found.first().height)
-                    inputQty = found.first().qty.toString()
-                    inputError = null
-                }
-                isRecognizing = false
-            }
-            .addOnFailureListener {
-                ocrRawText = ""
-                isRecognizing = false
-            }
+        ocrCandidates.addAll(found)
+    }
+
+    fun runOcrAuto(bitmap: Bitmap) {
+        isRecognizing = true
+        recognizeBestAngle(recognizer, bitmap) { text ->
+            applyOcrText(text)
+            isRecognizing = false
+        }
     }
 
     val takePictureLauncher = rememberLauncherForActivityResult(
@@ -400,7 +442,7 @@ fun CamKesimApp() {
             val bmp = captured?.let { loadBitmapFromUri(context, it) }
             photoBitmap = bmp
             if (bmp != null) {
-                runOcrOnBitmap(bmp)
+                runOcrAuto(bmp)
             }
         }
     }
@@ -490,12 +532,16 @@ fun CamKesimApp() {
                                     IconButton(onClick = {
                                         val rotated = rotateBitmap(photoBitmap!!, 90f)
                                         photoBitmap = rotated
-                                        runOcrOnBitmap(rotated)
+                                        isRecognizing = true
+                                        recognizeBestAngle(recognizer, rotated, listOf(0f)) { text ->
+                                            applyOcrText(text)
+                                            isRecognizing = false
+                                        }
                                     }) {
                                         Icon(Icons.Default.RotateRight, contentDescription = "90° Döndür")
                                     }
-                                    TextButton(onClick = { launchCamera() }) {
-                                        Text("Yeniden Çek", fontSize = 12.sp)
+                                    IconButton(onClick = { runOcrAuto(photoBitmap!!) }) {
+                                        Icon(Icons.Default.Refresh, contentDescription = "Yeniden Tara")
                                     }
                                     TextButton(onClick = {
                                         photoBitmap = null
@@ -524,72 +570,84 @@ fun CamKesimApp() {
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                    Text("Fotoğraftan ölçüler okunuyor...", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                    Text("Açılar taranıyor...", fontSize = 12.sp, color = Color(0xFF94A3B8))
                                 }
-                            } else if (ocrCandidates.isNotEmpty()) {
-                                Text(
-                                    "Okunan Ölçüler (onaylayıp ekle):",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFF34D399)
+                            } else {
+                                OutlinedTextField(
+                                    value = ocrRawText,
+                                    onValueChange = { ocrRawText = it },
+                                    label = { Text("Okunan Ham Metin (düzeltilebilir)") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    minLines = 2,
+                                    maxLines = 4
                                 )
-                                ocrCandidates.forEach { cand ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(Color(0xFF0F172A), RoundedCornerShape(8.dp))
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            "${fmt(cand.width)} × ${fmt(cand.height)} cm (${cand.qty} adet)",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                        TextButton(
-                                            onClick = {
+                                Button(
+                                    onClick = { applyOcrText(ocrRawText) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Metinden Ölçü Çıkar")
+                                }
+
+                                if (ocrCandidates.isNotEmpty()) {
+                                    Text(
+                                        "Aday Ölçüler:",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFF34D399)
+                                    )
+                                    ocrCandidates.forEach { cand ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(Color(0xFF0F172A), RoundedCornerShape(8.dp))
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                "${fmt(cand.width)} × ${fmt(cand.height)} cm (${cand.qty} adet)",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            TextButton(
+                                                onClick = {
+                                                    glassRows.add(
+                                                        GlassInputRow(
+                                                            id = System.nanoTime(),
+                                                            width = cand.width,
+                                                            height = cand.height,
+                                                            qty = cand.qty
+                                                        )
+                                                    )
+                                                    ocrCandidates.remove(cand)
+                                                }
+                                            ) {
+                                                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Ekle", fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                    Button(
+                                        onClick = {
+                                            ocrCandidates.forEach { cand ->
                                                 glassRows.add(
                                                     GlassInputRow(
-                                                        id = System.nanoTime(),
+                                                        id = System.nanoTime() + glassRows.size,
                                                         width = cand.width,
                                                         height = cand.height,
                                                         qty = cand.qty
                                                     )
                                                 )
-                                                ocrCandidates.remove(cand)
                                             }
-                                        ) {
-                                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Ekle", fontSize = 12.sp)
-                                        }
+                                            ocrCandidates.clear()
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Tüm Adayları Listeye Aktar")
                                     }
                                 }
-                                Button(
-                                    onClick = {
-                                        ocrCandidates.forEach { cand ->
-                                            glassRows.add(
-                                                GlassInputRow(
-                                                    id = System.nanoTime() + glassRows.size,
-                                                    width = cand.width,
-                                                    height = cand.height,
-                                                    qty = cand.qty
-                                                )
-                                            )
-                                        }
-                                        ocrCandidates.clear()
-                                    },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text("Tüm Okunanları Listeye Aktar")
-                                }
-                            } else if (ocrRawText.isNotBlank()) {
-                                Text(
-                                    "Otomatik ölçü bulunamadı; sağ üstten 90° döndürüp tekrar dene.",
-                                    fontSize = 12.sp,
-                                    color = Color(0xFFFBBF24)
-                                )
                             }
                         }
                     }
