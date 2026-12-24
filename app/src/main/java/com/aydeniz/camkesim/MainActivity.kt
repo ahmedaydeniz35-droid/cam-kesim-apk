@@ -1,13 +1,16 @@
 package com.aydeniz.camkesim
 
+import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -396,43 +399,60 @@ private fun renderSheetBitmap(sheet: SheetResult, isDoubleGlass: Boolean): Bitma
     return bitmap
 }
 
-private fun exportSheetJpgAndShare(
+private fun saveSheetJpgToDevice(
     context: Context,
     sheet: SheetResult,
     isDoubleGlass: Boolean,
     onResult: (String) -> Unit
 ) {
     runCatching {
-        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val file = File(dir, "cam_kesim_tabaka_${sheet.sheetIndex}.jpg")
+        val fileName = "cam_kesim_tabaka_${sheet.sheetIndex}_${System.currentTimeMillis()}.jpg"
         val bitmap = renderSheetBitmap(sheet, isDoubleGlass)
-        FileOutputStream(file).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+
+        val resolver = context.contentResolver
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/CamKesim")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("MediaStore kaydı açılamadı")
+            resolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            } ?: error("Çıktı akışı açılamadı")
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "CamKesim"
+            ).apply { mkdirs() }
+            val file = File(dir, fileName)
+            FileOutputStream(file).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            }
         }
         bitmap.recycle()
-
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/jpeg"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, "Tabaka ${sheet.sheetIndex} JPG Paylaş / Yazdır"))
-        onResult("Tabaka ${sheet.sheetIndex} JPG hazırlandı")
+        onResult("Galeriye kaydedildi: Pictures/CamKesim/$fileName")
     }.onFailure {
-        onResult("JPG oluşturulamadı: ${it.localizedMessage ?: "hata"}")
+        onResult("JPG kaydedilemedi: ${it.localizedMessage ?: "hata"}")
     }
 }
 
-private fun exportSheetsPdfAndShare(
+private fun saveSheetsPdfToDevice(
     context: Context,
     sheets: List<SheetResult>,
     isDoubleGlass: Boolean,
     onResult: (String) -> Unit
 ) {
     runCatching {
+        val fileName = "cam_kesim_plan_${System.currentTimeMillis()}.pdf"
         val pdf = PdfDocument()
-        val pageW = 842 // A4 yatay (pt)
+        val pageW = 842
         val pageH = 595
         val margin = 28f
 
@@ -490,21 +510,35 @@ private fun exportSheetsPdfAndShare(
             pdf.finishPage(page)
         }
 
-        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val file = File(dir, "cam_kesim_plan_${System.currentTimeMillis()}.pdf")
-        FileOutputStream(file).use { out -> pdf.writeTo(out) }
+        val resolver = context.contentResolver
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/CamKesim")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Downloads kaydı açılamadı")
+            resolver.openOutputStream(uri)?.use { out -> pdf.writeTo(out) }
+                ?: error("PDF akışı açılamadı")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "CamKesim"
+            ).apply { mkdirs() }
+            val file = File(dir, fileName)
+            FileOutputStream(file).use { out -> pdf.writeTo(out) }
+        }
         pdf.close()
 
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, "Kesim Planı PDF Paylaş / Yazdır"))
-        onResult("PDF hazırlandı (${sheets.size} sayfa)")
+        onResult("İndirilenlere kaydedildi: Downloads/CamKesim/$fileName")
     }.onFailure {
-        onResult("PDF oluşturulamadı: ${it.localizedMessage ?: "hata"}")
+        onResult("PDF kaydedilemedi: ${it.localizedMessage ?: "hata"}")
     }
 }
 
@@ -1276,7 +1310,7 @@ fun CamKesimApp() {
                             }
                             Button(
                                 onClick = {
-                                    exportSheetsPdfAndShare(context, resultSheets, isDoubleGlass) { msg ->
+                                    saveSheetsPdfToDevice(context, resultSheets, isDoubleGlass) { msg ->
                                         statusMessage = msg
                                     }
                                 },
@@ -1285,7 +1319,7 @@ fun CamKesimApp() {
                             ) {
                                 Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Tüm Tabakaları PDF Çıktısı Al")
+                                Text("Tüm Tabakaları PDF Kaydet")
                             }
                         }
                     }
@@ -1295,7 +1329,7 @@ fun CamKesimApp() {
                     SheetCard(
                         sheet = sheet,
                         onExportJpg = {
-                            exportSheetJpgAndShare(context, sheet, isDoubleGlass) { msg ->
+                            saveSheetJpgToDevice(context, sheet, isDoubleGlass) { msg ->
                                 statusMessage = msg
                             }
                         }
